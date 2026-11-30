@@ -6,11 +6,11 @@ Content-Type: application/json
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "branch": "hw-07",
-  "accounts": "acc-7",
+  "branch": "hw-07-bonus",
+  "accounts": "acc-16",
   "ratePerSecond": 5,
-  "testCount": 1000,
-  "processingTimeMillis": 6000
+  "testCount": 800,
+  "processingTimeMillis": 5000
 }
 
 ### Stop running test to save credits
