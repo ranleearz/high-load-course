@@ -45,7 +45,9 @@ class PaymentExternalSystemAdapterImpl(
         private const val WARMUP_SAMPLES = 100
         private const val WARMUP_FACTOR = 2.0
         private const val RETRY_PARALLELISM = 2
-        private const val ATTEMPT_TIMEOUT_FACTOR = 1.2
+        private const val SERVER_TIMEOUT_MARGIN_MS = 500L
+        private const val CLIENT_TIMEOUT_SLACK_MS = 1_000L
+        private const val SLOT_RELEASE_MARGIN_MS = 50L
         private val attemptExecutor = Executors.newCachedThreadPool { r ->
             Thread(r, "payment-attempt").apply { isDaemon = true }
         }
@@ -109,6 +111,7 @@ class PaymentExternalSystemAdapterImpl(
         @Volatile var submittedAt: Long? = null
         @Volatile var call: Call? = null
         @Volatile var cancelled = false
+        @Volatile var serverTimeoutMs: Long = 0
 
         fun cancel() {
             cancelled = true
@@ -259,6 +262,8 @@ class PaymentExternalSystemAdapterImpl(
         val submittedAt: Long?,
         val elapsed: Long?,
         val finishedAt: Long,
+        val responded: Boolean,
+        val serverTimeoutMs: Long,
     )
 
     private fun runRound(paymentId: UUID, amount: Int, round: List<PaymentAttempt>, deadline: Long): List<AttemptOutcome> {
@@ -292,7 +297,9 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun releaseSlot(outcome: AttemptOutcome) {
         val elapsed = outcome.elapsed
-        val releaseDelay = if ((outcome.timedOut || outcome.cancelled) && elapsed != null) processingP99Ms - elapsed else 0L
+        val releaseDelay = if (!outcome.responded && elapsed != null) {
+            outcome.serverTimeoutMs + SLOT_RELEASE_MARGIN_MS - elapsed
+        } else 0L
         if (releaseDelay > 0) {
             slotReleaser.schedule({ parallelRequestsSemaphore.release() }, releaseDelay, TimeUnit.MILLISECONDS)
         } else {
@@ -306,20 +313,21 @@ class PaymentExternalSystemAdapterImpl(
         var reason: String? = null
         var retryable = false
         var timedOut = false
+        var processed = false
         var responded = false
         var kind = "unknown"
+        val serverTimeout = serverTimeoutMs()
+        attempt.serverTimeoutMs = serverTimeout
 
         try {
             val request = Request.Builder().run {
-                url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount")
+                url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=${Duration.ofMillis(serverTimeout)}")
                 post(emptyBody)
                 tag(PaymentAttempt::class.java, attempt)
             }.build()
 
             val call = client.newCall(request)
-            val deadlineTimeout = deadline - System.currentTimeMillis() - 50
-            val httpTimeout = minOf(attemptTimeoutMs(), deadlineTimeout).coerceAtLeast(1L)
-            call.timeout().timeout(httpTimeout, TimeUnit.MILLISECONDS)
+            call.timeout().timeout(serverTimeout + CLIENT_TIMEOUT_SLACK_MS, TimeUnit.MILLISECONDS)
             attempt.call = call
             if (attempt.cancelled) call.cancel()
 
@@ -334,14 +342,16 @@ class PaymentExternalSystemAdapterImpl(
                 logger.debug("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
                 result = body.result
                 reason = body.message
-                retryable = !result && (response.isSuccessful || response.code == 429 || response.code >= 500)
+                responded = true
+                retryable = !result && (response.isSuccessful || response.code == 408 || response.code == 429 || response.code >= 500)
                 kind = when {
                     result -> "success"
+                    response.code == 408 -> "server_timeout"
                     response.code == 429 -> "rate_limit"
                     response.isSuccessful -> "error"
                     else -> "http_${response.code}"
                 }
-                responded = true
+                processed = response.isSuccessful
             }
         } catch (e: Exception) {
             timedOut = e is InterruptedIOException && !attempt.cancelled
@@ -367,13 +377,13 @@ class PaymentExternalSystemAdapterImpl(
         val submittedAt = attempt.submittedAt
         val elapsed = submittedAt?.let { finishedAt - it }
         if (elapsed != null) {
-            if (responded) recordProcessing(elapsed)
+            if (processed) recordProcessing(elapsed)
             if (!attempt.cancelled) attemptTimer(kind).record(elapsed, TimeUnit.MILLISECONDS)
             processing.decrementAndGet()
         }
         return AttemptOutcome(
             transactionId, result, kind, reason, retryable, timedOut, attempt.cancelled,
-            attempt.createdAt, submittedAt, elapsed, finishedAt
+            attempt.createdAt, submittedAt, elapsed, finishedAt, responded, serverTimeout
         )
     }
 
@@ -381,7 +391,9 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun retryLatestStart(deadline: Long) = deadline - processingP50Ms - ADMISSION_MARGIN_MS
 
-    private fun attemptTimeoutMs() = (processingP99Ms * ATTEMPT_TIMEOUT_FACTOR).toLong()
+    private fun serverTimeoutMs() = processingP99Ms + SERVER_TIMEOUT_MARGIN_MS
+
+    private fun attemptTimeoutMs() = serverTimeoutMs()
 
     override fun price() = properties.price
     override fun isEnabled() = properties.enabled
