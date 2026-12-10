@@ -2,6 +2,7 @@ package ru.quipy.common.utils
 
 import java.time.Duration
 import java.util.ArrayDeque
+import java.util.concurrent.locks.Condition
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -12,9 +13,8 @@ class SlidingWindowRateLimiter(
 ) : RateLimiter {
     private val windowNanos = window.toNanos()
     private val submissions = ArrayDeque<Long>()
-    private val waiters = ArrayDeque<Any>()
+    private val waiters = ArrayDeque<Condition>()
     private val lock = ReentrantLock(true)
-    private val changed = lock.newCondition()
 
     init {
         require(rate > 0)
@@ -29,19 +29,28 @@ class SlidingWindowRateLimiter(
         true
     }
 
-    fun millisUntilAvailable(pendingRequests: Int): Long = lock.withLock {
+    fun millisUntilAvailable(pendingRequests: Int): Long {
         require(pendingRequests > 0)
-        val now = nanoTime()
-        removeExpired(now)
-        val free = rate - submissions.size
-        val missing = pendingRequests - free
-        if (missing <= 0) return@withLock 0L
+        if (lock.hasQueuedThreads() || !lock.tryLock()) {
+            // Если лимитер занят, считаем текущее окно заполненным.
+            val windows = (pendingRequests - 1L) / rate + 1
+            return (windows * windowNanos + 999_999) / 1_000_000
+        }
+        try {
+            val now = nanoTime()
+            removeExpired(now)
+            val free = rate - submissions.size
+            val missing = pendingRequests - free
+            if (missing <= 0) return 0L
 
-        val windowNumber = (missing - 1) / rate + 1
-        val index = ((missing - 1) % rate).toInt()
-        val submittedAt = submissions.elementAtOrNull(index) ?: now
-        val waitNanos = (submittedAt - now + windowNumber * windowNanos).coerceAtLeast(0)
-        (waitNanos + 999_999) / 1_000_000
+            val windowNumber = (missing - 1) / rate + 1
+            val index = ((missing - 1) % rate).toInt()
+            val submittedAt = submissions.elementAtOrNull(index) ?: now
+            val waitNanos = (submittedAt - now + windowNumber * windowNanos).coerceAtLeast(0)
+            return (waitNanos + 999_999) / 1_000_000
+        } finally {
+            lock.unlock()
+        }
     }
 
     fun awaitPermit(timeout: Duration): Boolean {
@@ -50,7 +59,7 @@ class SlidingWindowRateLimiter(
         if (timeoutNanos == 0L) return tick()
         val started = nanoTime()
         lock.lockInterruptibly()
-        val ticket = Any()
+        val ticket = lock.newCondition()
         waiters.addLast(ticket)
         try {
             while (true) {
@@ -61,17 +70,18 @@ class SlidingWindowRateLimiter(
                 if (waiters.first === ticket && submissions.size < rate) {
                     waiters.removeFirst()
                     submissions.addLast(now)
-                    changed.signalAll()
+                    waiters.peekFirst()?.signal()
                     return true
                 }
                 val untilNextPermit = if (waiters.first === ticket && submissions.size >= rate) {
                     windowNanos - (now - submissions.first)
                 } else remaining
-                changed.awaitNanos(minOf(remaining, untilNextPermit).coerceAtLeast(1))
+                ticket.awaitNanos(minOf(remaining, untilNextPermit).coerceAtLeast(1))
             }
         } finally {
+            val wasFirst = waiters.peekFirst() === ticket
             waiters.remove(ticket)
-            changed.signalAll()
+            if (wasFirst) waiters.peekFirst()?.signal()
             lock.unlock()
         }
     }
@@ -85,7 +95,7 @@ class SlidingWindowRateLimiter(
     private fun removeExpired(now: Long) {
         while (submissions.isNotEmpty() && now - submissions.first >= windowNanos) {
             submissions.removeFirst()
-            changed.signalAll()
+            waiters.peekFirst()?.signal()
         }
     }
 }
