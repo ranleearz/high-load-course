@@ -3,6 +3,7 @@ package ru.quipy.common.utils
 import org.junit.jupiter.api.Test
 import java.time.Duration
 import java.util.concurrent.Callable
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -60,6 +61,30 @@ class SlidingWindowRateLimiterTest {
             val results = workers.invokeAll(List(200) { Callable { limiter.tick() } })
             assertEquals(20, results.count { it.get() })
         } finally {
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `forecast assumes a full window when the limiter is busy`() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val limiter = SlidingWindowRateLimiter(2, Duration.ofSeconds(1)) {
+            entered.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+            0L
+        }
+        val workers = Executors.newFixedThreadPool(2)
+        try {
+            val acquired = workers.submit(Callable { limiter.tick() })
+            assertTrue(entered.await(2, TimeUnit.SECONDS))
+            val forecast = workers.submit(Callable { limiter.millisUntilAvailable(3) })
+            assertEquals(2000L, forecast.get(2, TimeUnit.SECONDS))
+            release.countDown()
+            assertTrue(acquired.get(2, TimeUnit.SECONDS))
+            assertEquals(0L, limiter.millisUntilAvailable(1))
+        } finally {
+            release.countDown()
             workers.shutdownNow()
         }
     }
