@@ -77,31 +77,8 @@ class OrderPayer(
         }
     }
 
-    private val workerCount = (paymentAccounts
-        .filter { it.isEnabled() }
-        .sumOf { it.parallelism() } * 2)
-        .coerceIn(16, 256)
-
-    private val paymentQueue = PriorityBlockingQueue<Runnable>(
-        8_000,
-        Comparator { left, right ->
-            (left as ScheduledPayment).deadline.compareTo((right as ScheduledPayment).deadline)
-        }
-    )
-
-    private val paymentExecutor = ThreadPoolExecutor(
-        workerCount,
-        workerCount,
-        0L,
-        TimeUnit.MILLISECONDS,
-        paymentQueue,
-        ThreadFactory { runnable ->
-            Thread(runnable, "payment-priority-executor").apply {
-                isDaemon = true
-                priority = Thread.NORM_PRIORITY
-            }
-        },
-        ThreadPoolExecutor.CallerRunsPolicy()
+    private val paymentExecutor = Executors.newThreadPerTaskExecutor(
+        Thread.ofVirtual().name("payment-", 0).factory()
     )
     private val queueWaitTimer = Timer.builder("payment_queue_wait_time")
         .description("Time a payment waits in the priority queue")
@@ -122,9 +99,6 @@ class OrderPayer(
         Gauge.builder("payment_rate_waiters") {
             paymentAccounts.sumOf { it.rateWaiters() }.toDouble()
         }.register(meterRegistry)
-        Gauge.builder("payment_queue_size") { paymentQueue.size.toDouble() }
-            .description("Current number of tasks waiting in the payment priority queue")
-            .register(meterRegistry)
     }
 
     fun processPayment(orderId: UUID, amount: Int, paymentId: UUID, deadline: Long): Long {
@@ -138,7 +112,7 @@ class OrderPayer(
     }
 
     fun checkCanAccept(deadline: Long) {
-        if (!paymentService.canAccept(deadline, paymentQueue.size)) {
+        if (!paymentService.canAccept(deadline, 0)) {
             rejected.increment()
             throw org.springframework.web.server.ResponseStatusException(
                 org.springframework.http.HttpStatus.TOO_MANY_REQUESTS,

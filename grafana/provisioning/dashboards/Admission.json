@@ -208,7 +208,7 @@
     {
       "id": 6,
       "type": "timeseries",
-      "title": "Очередь рабочих задач",
+      "title": "Активные подключения к Payment",
       "datasource": {
         "type": "prometheus",
         "uid": "PBFA97CFB590B2093"
@@ -222,8 +222,8 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "payment_queue_size{service=~\"$service\"}",
-          "legendFormat": "очередь"
+          "expr": "payment_provider_active_connections{service=~\"$service\"}",
+          "legendFormat": "{{account}}"
         }
       ],
       "fieldConfig": {

@@ -1,4 +1,4 @@
-### Тест 1 на сервере
+### Кейс 9: удалённый тест
 # @timeout 120
 POST http://77.234.215.138:34321/run
 Content-Type: application/json
@@ -6,11 +6,12 @@ Content-Type: application/json
 {
   "serviceName": "{{serviceName}}",
   "token": "{{token}}",
-  "branch": "hw-08",
-  "accounts": "acc-9",
-  "ratePerSecond": 100,
-  "testCount": 5000,
-  "processingTimeMillis": 20000
+  "branch": "hw-09",
+  "accounts": "acc-12",
+  "ratePerSecond": 1000,
+  "testCount": 200000,
+  "processingTimeMillis": 50000,
+  "onPremises": true
 }
 
 ### Stop running test to save credits

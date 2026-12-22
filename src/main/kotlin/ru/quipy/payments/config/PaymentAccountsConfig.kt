@@ -33,6 +33,12 @@ class PaymentAccountsConfig {
     @Value("\${payment.token}")
     lateinit var token: String
 
+    @Value("\${payment.http2}")
+    var paymentHttp2: Boolean = true
+
+    @Value("\${payment.http2-pools}")
+    var paymentHttp2Pools: Int = 128
+
     @Value("#{'\${payment.accounts}'.split(',')}")
     lateinit var allowedAccounts: List<String>
 
@@ -63,6 +69,8 @@ class PaymentAccountsConfig {
                     paymentProviderHostPort,
                     token,
                     meterRegistry,
+                    paymentHttp2,
+                    paymentHttp2Pools,
                 )
             }
     }
