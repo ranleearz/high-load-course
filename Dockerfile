@@ -6,7 +6,7 @@ RUN mvn dependency:go-offline
 COPY src src
 RUN mvn package
 
-FROM eclipse-temurin:21-alpine
+FROM eclipse-temurin:25-jre
 
 COPY --from=build /app/target/*.jar /high-load-course.jar
 

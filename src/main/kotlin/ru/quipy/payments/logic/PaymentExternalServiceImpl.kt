@@ -10,6 +10,7 @@ import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
 import org.slf4j.LoggerFactory
@@ -33,6 +34,8 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     private val meterRegistry: MeterRegistry,
+    private val paymentHttp2: Boolean,
+    paymentHttp2Pools: Int,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -75,8 +78,17 @@ class PaymentExternalSystemAdapterImpl(
     private var processingP50Ms = expectedProcessingMs.coerceAtLeast(1)
 
     private val parallelRequestsSemaphore = Semaphore(parallelPermits, true)
+    // Separate pools spread concurrent streams across several TCP connections.
+    private val connectionPools = List(if (paymentHttp2) paymentHttp2Pools.coerceAtLeast(1) else 1) {
+        ConnectionPool(if (paymentHttp2) 1 else parallelPermits, 1L, TimeUnit.MINUTES)
+    }
+    private val nextClient = AtomicInteger()
 
     init {
+        Gauge.builder("payment_provider_active_connections", connectionPools) { pools ->
+            pools.sumOf { (it.connectionCount() - it.idleConnectionCount()).coerceAtLeast(0) }.toDouble()
+        }.tag("account", accountName).register(meterRegistry)
+
         Gauge.builder("payment_attempt_timeout") { attemptTimeoutMs() / 1000.0 }
             .description("Current per-attempt HTTP timeout")
             .tag("account", accountName)
@@ -121,6 +133,7 @@ class PaymentExternalSystemAdapterImpl(
     private class RateWaitTimeout : IOException("Deadline exceeded while waiting for rate limit")
 
     private val client = OkHttpClient.Builder()
+        .protocols(listOf(if (paymentHttp2) Protocol.H2_PRIOR_KNOWLEDGE else Protocol.HTTP_1_1))
         .addNetworkInterceptor { chain ->
             val attempt = checkNotNull(chain.request().tag(PaymentAttempt::class.java))
             if (attempt.submittedAt != null) {
@@ -145,11 +158,11 @@ class PaymentExternalSystemAdapterImpl(
                 maxRequestsPerHost = parallelPermits
             }
         )
-        .connectionPool(ConnectionPool(parallelPermits, 1L, TimeUnit.MINUTES))
         .connectTimeout(Duration.ofSeconds(5))
         .readTimeout(Duration.ZERO)
         .writeTimeout(Duration.ofSeconds(5))
         .build()
+    private val clients = connectionPools.map { client.newBuilder().connectionPool(it).build() }
 
     override fun canAccept(deadline: Long, queuedRequests: Int): Boolean {
         if (properties.rateLimitPerSec <= 0 || properties.parallelRequests <= 0) {
@@ -317,7 +330,8 @@ class PaymentExternalSystemAdapterImpl(
                 tag(PaymentAttempt::class.java, attempt)
             }.build()
 
-            val call = client.newCall(request)
+            val index = Math.floorMod(nextClient.getAndIncrement(), clients.size)
+            val call = clients[index].newCall(request)
             val deadlineTimeout = deadline - System.currentTimeMillis() - 50
             val httpTimeout = minOf(attemptTimeoutMs(), deadlineTimeout).coerceAtLeast(1L)
             call.timeout().timeout(httpTimeout, TimeUnit.MILLISECONDS)
@@ -382,7 +396,11 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun retryLatestStart(deadline: Long) = deadline - processingP50Ms - ADMISSION_MARGIN_MS
 
-    private fun attemptTimeoutMs() = (processingP99Ms * ATTEMPT_TIMEOUT_FACTOR).toLong()
+    private fun attemptTimeoutMs(): Long {
+        val measuredTimeout = (processingP99Ms * ATTEMPT_TIMEOUT_FACTOR).toLong()
+        // Completed responses alone can underestimate latency when HTTP/2 streams wait to be sent.
+        return if (paymentHttp2) maxOf(measuredTimeout, expectedProcessingMs * 2) else measuredTimeout
+    }
 
     override fun price() = properties.price
     override fun isEnabled() = properties.enabled
